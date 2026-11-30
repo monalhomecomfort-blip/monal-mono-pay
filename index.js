@@ -18676,12 +18676,6 @@ app.post("/api/staff/create-warehouse", async (req, res) => {
               AND NOT (
                     LOWER(TRIM(COALESCE(p.product_key, ''))) LIKE 'certificate_%'
                     OR LOWER(TRIM(COALESCE(p.display_name, ''))) LIKE '%сертифікат%'
-                    OR LOWER(TRIM(COALESCE(p.category_slug, ''))) IN ('discovery', 'discovery-set')
-                    OR LOWER(TRIM(COALESCE(p.product_key, ''))) LIKE '%discovery%'
-                    OR LOWER(TRIM(COALESCE(p.display_name, ''))) LIKE '%discovery%'
-                    OR LOWER(TRIM(COALESCE(p.display_name, ''))) LIKE '%діскавер%'
-                    OR LOWER(TRIM(COALESCE(p.product_label, ''))) LIKE '%discovery%'
-                    OR LOWER(TRIM(COALESCE(p.product_label, ''))) LIKE '%діскавер%'
               )
             ORDER BY p.category_slug ASC, p.display_name ASC
             `,
@@ -18957,12 +18951,6 @@ app.post("/api/staff/stock-manage-items", async (req, res) => {
               AND NOT (
                     LOWER(TRIM(COALESCE(p.product_key, ''))) LIKE 'certificate_%'
                     OR LOWER(TRIM(COALESCE(p.display_name, ''))) LIKE '%сертифікат%'
-                    OR LOWER(TRIM(COALESCE(p.category_slug, ''))) IN ('discovery', 'discovery-set')
-                    OR LOWER(TRIM(COALESCE(p.product_key, ''))) LIKE '%discovery%'
-                    OR LOWER(TRIM(COALESCE(p.display_name, ''))) LIKE '%discovery%'
-                    OR LOWER(TRIM(COALESCE(p.display_name, ''))) LIKE '%діскавер%'
-                    OR LOWER(TRIM(COALESCE(p.product_label, ''))) LIKE '%discovery%'
-                    OR LOWER(TRIM(COALESCE(p.product_label, ''))) LIKE '%діскавер%'
               )
               AND NOT EXISTS (
                     SELECT 1
@@ -18998,9 +18986,6 @@ app.post("/api/staff/stock-manage-items", async (req, res) => {
               AND NOT (
                     LOWER(TRIM(COALESCE(sb.product_key, ''))) LIKE 'certificate_%'
                     OR LOWER(TRIM(COALESCE(sb.product_display_name, ''))) LIKE '%сертифікат%'
-                    OR LOWER(TRIM(COALESCE(sb.product_key, ''))) LIKE '%discovery%'
-                    OR LOWER(TRIM(COALESCE(sb.product_display_name, ''))) LIKE '%discovery%'
-                    OR LOWER(TRIM(COALESCE(sb.product_display_name, ''))) LIKE '%діскавер%'
               )
             ORDER BY sb.product_display_name ASC
             `,
