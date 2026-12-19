@@ -12718,6 +12718,94 @@ app.post(
     }
 );
 
+/* ===================== PUBLIC: STATIC CATALOG INDEX ===================== */
+
+app.get("/api/site-catalog/static-index", async (req, res) => {
+    try {
+        const [rows] = await db.query(
+            `
+            SELECT
+                pc.id AS products_catalog_id,
+                pc.product_key,
+                pc.product_name,
+                pc.display_name,
+                pc.product_label,
+                pc.category_slug,
+                pc.capacity_ml,
+                pc.price,
+                COALESCE(pc.is_in_stock, 1) AS is_in_stock,
+                o.static_card_id,
+                (
+                    SELECT a.aroma_slug
+                    FROM site_catalog_aromas a
+                    WHERE a.is_active = 1
+                      AND LOWER(TRIM(a.display_name)) = LOWER(TRIM(pc.product_name))
+                    ORDER BY a.id ASC
+                    LIMIT 1
+                ) AS aroma_slug
+            FROM products_catalog pc
+            LEFT JOIN site_catalog_static_overrides o
+                ON o.products_catalog_id = pc.id
+            WHERE pc.is_active = 1
+              AND COALESCE(pc.staff_only, 0) = 0
+              AND COALESCE(o.visibility_status, 'inherit') <> 'hidden'
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM site_catalog_products p
+                  WHERE p.products_catalog_id = pc.id
+              )
+            ORDER BY pc.category_slug ASC, pc.id ASC
+            `
+        );
+
+        const products = rows.map(row => {
+            const category = String(row.category_slug || "").trim().toLowerCase();
+            const hasAroma = ["parfums", "aromadiffusers", "refills"].includes(category);
+            const aromaSlug = hasAroma
+                ? row.aroma_slug || getLegacyStaticAromaSlug(row.product_key)
+                : "";
+
+            const capacityMl = row.capacity_ml || getLegacyStaticCapacityMl(row.product_key);
+
+            const staticCardId = String(
+                row.static_card_id ||
+                getStaticCatalogCardId({
+                    categorySlug: category,
+                    aromaSlug,
+                    capacityMl,
+                    productName: row.product_name
+                }) ||
+                ""
+            ).trim();
+
+            return {
+                products_catalog_id: Number(row.products_catalog_id),
+                product_key: row.product_key,
+                product_name: row.product_name,
+                display_name: row.display_name,
+                product_label: row.product_label,
+                category_slug: category,
+                aroma_slug: aromaSlug,
+                capacity_ml: capacityMl ? Number(capacityMl) : null,
+                static_card_id: staticCardId || null,
+                price: Number(row.price || 0),
+                is_in_stock: Number(row.is_in_stock ?? 1) === 1
+            };
+        });
+
+        return res.json({ ok: true, products });
+
+    } catch (err) {
+        console.error("PUBLIC STATIC CATALOG INDEX ERROR:", err);
+
+        return res.status(500).json({
+            ok: false,
+            products: [],
+            error: "server error"
+        });
+    }
+});
+
 /* ===================== PUBLIC: STATIC CATALOG OVERRIDES ===================== */
 
 app.get(
@@ -14704,7 +14792,7 @@ app.get(
                         p.volume_value,
                         p.volume_unit,
                         p.volume_label,
-                        p.price,
+                        COALESCE(pc.price, p.price) AS price,
                         p.badge,
                         p.sort_order,
                         p.products_catalog_id,
