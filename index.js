@@ -7,6 +7,106 @@ import bcrypt from "bcrypt";
 
 const app = express();
 
+
+/* ===================== MONAL SITE PUBLICATION ===================== */
+
+let monalSitePublishTimer = null;
+
+function queueMonalSitePublication(reason) {
+    if (monalSitePublishTimer) {
+        clearTimeout(monalSitePublishTimer);
+    }
+
+    monalSitePublishTimer = setTimeout(() => {
+        monalSitePublishTimer = null;
+        void requestMonalSitePublication(reason);
+    }, 5000);
+}
+
+async function requestMonalSitePublication(reason) {
+    const token = String(
+        process.env.MONAL_GITHUB_ACTIONS_TOKEN || ""
+    ).trim();
+
+    const owner = String(
+        process.env.MONAL_GITHUB_OWNER || ""
+    ).trim();
+
+    const repo = String(
+        process.env.MONAL_GITHUB_REPO || ""
+    ).trim();
+
+    const branch = String(
+        process.env.MONAL_GITHUB_BRANCH || "main"
+    ).trim();
+
+    if (!token || !owner || !repo) {
+        console.warn(
+            "MONAL SITE PUBLICATION: GitHub Actions is not configured"
+        );
+
+        return;
+    }
+
+    const url =
+        `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/actions/workflows/publish-site.yml/dispatches`;
+
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+            const response = await fetch(url, {
+                method: "POST",
+
+                headers: {
+                    "Accept": "application/vnd.github+json",
+                    "Authorization": `Bearer ${token}`,
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "Content-Type": "application/json"
+                },
+
+                body: JSON.stringify({
+                    ref: branch,
+                    inputs: {
+                        publish: "true"
+                    }
+                }),
+
+                signal: AbortSignal.timeout(15000)
+            });
+
+            if (response.ok) {
+                console.log(
+                    "MONAL SITE PUBLICATION REQUESTED:",
+                    reason
+                );
+
+                return;
+            }
+
+            console.error(
+                "MONAL SITE PUBLICATION ERROR:",
+                response.status,
+                reason
+            );
+
+            if (response.status !== 429 && response.status < 500) {
+                return;
+            }
+
+        } catch (error) {
+            console.error(
+                "MONAL SITE PUBLICATION REQUEST ERROR:",
+                error.message
+            );
+        }
+
+        if (attempt < 3) {
+            await new Promise(resolve =>
+                setTimeout(resolve, 10000)
+            );
+        }
+    }
+}
+
 /* ===================== MYSQL ===================== */
 
 const db = mysql.createPool({
@@ -10539,7 +10639,6 @@ function normalizeSiteCatalogEditImages(
     return normalized;
 }
 
-
 /* ===================== STAFF: SAVE SITE CATALOG EDIT ===================== */
 
 app.post(
@@ -11099,6 +11198,8 @@ app.post(
 
                 await connection.commit();
 
+                queueMonalSitePublication("static-edit");
+
                 return res.json({
                     ok: true,
 
@@ -11173,6 +11274,7 @@ app.post(
                         p.product_group_key,
                         p.category_id,
                         p.products_catalog_id,
+                        p.status AS previous_status,
 
                         c.category_slug,
                         c.display_name
@@ -11810,6 +11912,13 @@ app.post(
 
             await connection.commit();
 
+            if (
+                status === "published" ||
+                current.previous_status === "published"
+            ) {
+                queueMonalSitePublication("staff-product-edit");
+            }
+
             return res.json({
                 ok: true,
 
@@ -11912,7 +12021,8 @@ app.post(
                     SELECT
                         id,
                         product_key,
-                        products_catalog_id
+                        products_catalog_id,
+                        status
                     FROM site_catalog_products
                     WHERE id = ?
                     LIMIT 1
@@ -11984,6 +12094,10 @@ app.post(
             }
 
             await connection.commit();
+
+            if (product.status === "published") {
+                queueMonalSitePublication("staff-product-delete");
+            }
 
             return res.json({
                 ok: true
@@ -12236,6 +12350,8 @@ app.post(
 
                 await connection.commit();
 
+                queueMonalSitePublication("static-visibility");
+
                 return res.json({
                     ok: true,
                     source,
@@ -12310,6 +12426,8 @@ app.post(
                 );
 
                 await connection.commit();
+
+                queueMonalSitePublication("staff-product-hidden");
 
                 return res.json({
                     ok: true,
@@ -12677,6 +12795,8 @@ app.post(
             );
 
             await connection.commit();
+
+            queueMonalSitePublication("staff-product-published");
 
             return res.json({
                 ok: true,
@@ -14729,6 +14849,10 @@ app.post(
 
             await connection.commit();
 
+            if (status === "published") {
+                queueMonalSitePublication("staff-product-create");
+            }
+
             return res.json({
                 ok: true,
                 product: {
@@ -15293,23 +15417,33 @@ app.post("/api/staff/assortment-update-stock", async (req, res) => {
 
         await connection.beginTransaction();
 
+        let changedCount = 0;
+
         for (const product of normalizedProducts) {
-            await connection.query(
+            const [result] = await connection.query(
                 `
                 UPDATE products_catalog
                 SET is_in_stock = ?
                 WHERE id = ?
                   AND is_active = 1
                   AND COALESCE(staff_only, 0) = 0
+                  AND COALESCE(is_in_stock, 1) <> ?
                 `,
                 [
                     product.isInStock,
-                    product.id
+                    product.id,
+                    product.isInStock
                 ]
             );
+
+            changedCount += Number(result.affectedRows || 0);
         }
 
         await connection.commit();
+
+        if (changedCount > 0) {
+            queueMonalSitePublication("public-stock-change");
+        }
 
         return res.json({
             ok: true,
@@ -15640,7 +15774,10 @@ app.post("/api/staff/admin-update-product", async (req, res) => {
                 display_name,
                 product_label,
                 category_slug,
-                capacity_ml
+                capacity_ml,
+                price,
+                is_active,
+                staff_only
             FROM products_catalog
             WHERE id = ?
             LIMIT 1
@@ -15709,6 +15846,21 @@ app.post("/api/staff/admin-update-product", async (req, res) => {
         );
 
         await connection.commit();
+
+        if (
+            Number(currentProduct.staff_only || 0) === 0 &&
+            (
+                Number(currentProduct.is_active) === 1 ||
+                isActive === 1
+            ) &&
+            (
+                Number(currentProduct.price) !== price ||
+                String(currentProduct.product_name || "") !== productName ||
+                Number(currentProduct.is_active) !== isActive
+            )
+        ) {
+            queueMonalSitePublication("public-admin-product-edit");
+        }
 
         return res.json({
             ok: true,
