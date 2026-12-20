@@ -10639,6 +10639,41 @@ function normalizeSiteCatalogEditImages(
     return normalized;
 }
 
+async function resolveSiteCatalogAromaByName(connection, displayName) {
+    const aromaSlug = slugifyStaffProductPart(displayName)
+        .replace(/_/g, "-");
+
+    if (!aromaSlug) {
+        return { error: "Не вдалося сформувати назву аромату" };
+    }
+
+    const [rows] = await connection.query(
+        `
+        SELECT id, aroma_slug, display_name, is_active
+        FROM site_catalog_aromas
+        WHERE aroma_slug = ?
+           OR LOWER(TRIM(display_name)) = LOWER(TRIM(?))
+        LIMIT 1
+        `,
+        [aromaSlug, displayName]
+    );
+
+    if (rows.length) {
+        if (!Number(rows[0].is_active)) {
+            return { error: "Такий аромат існує, але неактивний" };
+        }
+
+        return rows[0];
+    }
+
+    return {
+        id: null,
+        aroma_slug: aromaSlug,
+        display_name: displayName,
+        isNew: true
+    };
+}
+
 /* ===================== STAFF: SAVE SITE CATALOG EDIT ===================== */
 
 app.post(
@@ -10680,7 +10715,7 @@ app.post(
                     ""
                 ).trim();
 
-            const aromaId =
+            let aromaId =
                 Number(
                     req.body.aromaId || 0
                 ) || null;
@@ -11339,6 +11374,24 @@ app.post(
 
                 aroma =
                     aromaRows[0];
+
+            } else if (
+                ["aromadiffusers", "refills", "parfums"]
+                    .includes(current.category_slug)
+            ) {
+                aroma = await resolveSiteCatalogAromaByName(
+                    connection,
+                    displayName
+                );
+
+                if (aroma.error) {
+                    return res.status(400).json({
+                        ok: false,
+                        error: aroma.error
+                    });
+                }
+
+                aromaId = Number(aroma.id || 0) || null;
             }
 
             const {
@@ -11388,6 +11441,38 @@ app.post(
 
             await connection
                 .beginTransaction();
+
+            if (aroma?.isNew) {
+                const [aromaInsertResult] =
+                    await connection.query(
+                        `
+                        INSERT INTO site_catalog_aromas
+                        (
+                            aroma_slug,
+                            display_name,
+                            description,
+                            longevity,
+                            intensity,
+                            sort_order,
+                            is_active
+                        )
+                        VALUES (?, ?, ?, ?, ?, 0, 1)
+                        `,
+                        [
+                            aroma.aroma_slug,
+                            displayName,
+                            productDescription || null,
+                            longevity,
+                            intensity
+                        ]
+                    );
+
+                aromaId = Number(aromaInsertResult.insertId || 0);
+
+                if (!aromaId) {
+                    throw new Error("Не вдалося створити аромат");
+                }
+            }
 
             await connection.query(
                 `
@@ -14026,38 +14111,20 @@ app.post(
 
             let aroma = null;
 
-            if (createNewAroma) {
-                const aromaSlug =
-                    slugifyStaffProductPart(
-                        displayName
-                    )
-                        .replace(/_/g, "-");
+            if (createNewAroma || (isAromaticCategory && !aromaId)) {
+                aroma = await resolveSiteCatalogAromaByName(
+                    connection,
+                    displayName
+                );
 
-                if (!aromaSlug) {
+                if (aroma.error) {
                     return res.status(400).json({
                         ok: false,
-                        error:
-                            "Не вдалося сформувати назву нового аромату"
+                        error: aroma.error
                     });
                 }
 
-                const [existingAromaRows] =
-                    await connection.query(
-                        `
-                        SELECT id
-                        FROM site_catalog_aromas
-                        WHERE aroma_slug = ?
-                           OR LOWER(TRIM(display_name)) =
-                              LOWER(TRIM(?))
-                        LIMIT 1
-                        `,
-                        [
-                            aromaSlug,
-                            displayName
-                        ]
-                    );
-
-                if (existingAromaRows.length) {
+                if (createNewAroma && !aroma.isNew) {
                     return res.status(400).json({
                         ok: false,
                         error:
@@ -14065,12 +14132,7 @@ app.post(
                     });
                 }
 
-                aroma = {
-                    id: null,
-                    aroma_slug: aromaSlug,
-                    display_name: displayName,
-                    isNew: true
-                };
+                aromaId = Number(aroma.id || 0) || null;
 
             } else if (aromaId) {
                 const [aromaRows] =
