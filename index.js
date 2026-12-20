@@ -20950,6 +20950,24 @@ app.post("/register-order", async (req, res) => {
         const source = req.body.source || "site";
         const cleanEmail = String(userEmail || "").trim().toLowerCase();
 
+        const ga4ClientId = req.body.ga4Context?.client_id;
+        const ga4SessionId = req.body.ga4Context?.session_id;
+
+        const ga4Context =
+            source === "site" &&
+            req.headers.origin === "https://monal.com.ua" &&
+            typeof ga4ClientId === "string" &&
+            /^[1-9]\d{0,19}\.[1-9]\d{0,19}$/.test(ga4ClientId)
+                ? {
+                    client_id: ga4ClientId,
+                    session_id:
+                        typeof ga4SessionId === "string" &&
+                        /^[1-9]\d{0,15}$/.test(ga4SessionId) &&
+                        Number.isSafeInteger(Number(ga4SessionId))
+                            ? Number(ga4SessionId)
+                            : null
+                }
+                : null;
         let customerDbId = null;
         let finalUserEmail = userEmail || null;
 
@@ -21002,6 +21020,7 @@ app.post("/register-order", async (req, res) => {
             userEmail: finalUserEmail || null,
             customerStatus: customerStatus || null,
             welcomeDiscountUsed: Boolean(welcomeDiscountUsed),
+            ga4Context,
 
             // для сертифікатів
             certificates: Array.isArray(certificates) ? certificates : null,
