@@ -698,19 +698,273 @@ async function getPendingMonalOrder(orderId) {
     return order;
 }
 
-async function completePendingMonalOrder(orderId) {
-    await db.query(
+/* ===================== GA4 PURCHASE ===================== */
+
+const MONAL_GA4_LEGACY_IDS = {
+    2: "monal_diffuser_shadow_of_fig",
+    3: "monal_diffuser_nocturne",
+    4: "monal_diffuser_crown_of_olive",
+    5: "monal_diffuser_green_haven",
+    6: "monal_diffuser_vesper",
+    7: "monal_diffuser_rosalya",
+    8: "monal_diffuser_drift",
+    9: "monal_diffuser_freedom",
+    10: "monal_diffuser_golden_rum",
+    11: "monal_diffuser_stone_&_salt",
+
+    12: "monal_refill_shadow_of_fig",
+    13: "monal_refill_nocturne",
+    14: "monal_refill_crown_of_olive",
+    15: "monal_refill_green_haven",
+    16: "monal_refill_vesper",
+    17: "monal_refill_rosalya",
+    18: "monal_refill_drift",
+    19: "monal_refill_freedom",
+    20: "monal_refill_golden_rum",
+    21: "monal_refill_stone_and_salt",
+
+    23: "monal_home_perfume_golden_rum",
+    24: "monal_home_perfume_stone_&_salt",
+    25: "monal_home_perfume_drift",
+    26: "monal_home_perfume_freedom",
+    27: "monal_home_perfume_green_haven",
+    28: "monal_home_perfume_nocturne",
+    29: "monal_home_perfume_crown_of_olive",
+    30: "monal_home_perfume_shadow_of_fig",
+    31: "monal_home_perfume_vesper",
+    32: "monal_home_perfume_rosalya",
+
+    33: "monal_discovery_set"
+};
+
+function getMonalGA4PurchaseItems(order, valueCents) {
+    const rows = (order.items || []).map(item => {
+        const name = String(item.name || "").trim();
+        const label = String(item.label || "").trim();
+        const price = Number(item.price);
+        const id = Number(item.product_id || 0);
+        const isDiscovery = /^discovery set/i.test(name);
+
+        if (!name || !Number.isFinite(price) || price < 0) {
+            throw new Error("Invalid analytics item");
+        }
+
+        const itemId = isDiscovery
+            ? "monal_discovery_set"
+            : Number.isInteger(id) && id > 0
+                ? MONAL_GA4_LEGACY_IDS[id] || "monal-" + id
+                : "";
+
+        const itemName = label &&
+            !name.toLowerCase().startsWith(label.toLowerCase())
+                ? label + " " + name
+                : name;
+
+        return {
+            fullPriceCents: Math.round(price * 100),
+
+            isCertificate: /сертиф/i.test(name + " " + label) ||
+                /certificate/i.test(String(item.category_slug || "")),
+
+            item: {
+                ...(itemId ? { item_id: itemId } : {}),
+                item_name: itemName.slice(0, 100),
+                item_brand: "Monal",
+                item_category: (isDiscovery
+                    ? "discovery"
+                    : String(item.category_slug || label || "other")).slice(0, 100),
+                quantity: 1
+            }
+        };
+    });
+
+    if (!rows.length || rows.length > 200) return [];
+
+    const fixedTotal = rows
+        .filter(row => row.isCertificate)
+        .reduce((sum, row) => sum + row.fullPriceCents, 0);
+
+    const adjustableTotal = rows
+        .filter(row => !row.isCertificate)
+        .reduce((sum, row) => sum + row.fullPriceCents, 0);
+
+    const adjustableValue = valueCents - fixedTotal;
+
+    if (adjustableValue < 0 || adjustableValue > adjustableTotal) {
+        return [];
+    }
+
+    let cumulative = 0;
+    let allocated = 0;
+
+    return rows.map(row => {
+        if (row.isCertificate) {
+            return {
+                ...row.item,
+                price: row.fullPriceCents / 100
+            };
+        }
+
+        cumulative += row.fullPriceCents;
+
+        const target = adjustableTotal > 0
+            ? Math.round(adjustableValue * cumulative / adjustableTotal)
+            : 0;
+
+        const priceCents = target - allocated;
+        allocated = target;
+
+        return {
+            ...row.item,
+            price: priceCents / 100
+        };
+    });
+}
+
+async function sendMonalGA4Purchase(orderId, order, monoData = null) {
+    try {
+        const apiSecret = String(process.env.GA4_API_SECRET || "").trim();
+        const context = order?.ga4Context;
+
+        if (
+            !apiSecret ||
+            order?.source !== "site" ||
+            !context?.client_id
+        ) {
+            return;
+        }
+
+        const orderCents = Math.round(Number(order.orderAmount) * 100);
+        const paidCents = Math.round(Number(order.paidAmount || 0) * 100);
+        const dueCents = Math.round(Number(order.dueAmount || 0) * 100);
+        const certificateCents = Math.round(Number(order.certificateAmount || 0) * 100);
+
+        if (
+            ![orderCents, paidCents, dueCents, certificateCents].every(
+                amount => Number.isSafeInteger(amount) && amount >= 0
+            )
+        ) {
+            return;
+        }
+
+        const valueCents = Math.max(0, orderCents - certificateCents);
+
+        if (paidCents + dueCents !== valueCents) {
+            console.warn("GA4 PURCHASE AMOUNT MISMATCH:", orderId);
+            return;
+        }
+
+        if (monoData) {
+            const invoiceId = String(monoData.invoiceId || "");
+
+            if (!invoiceId || paidCents <= 0) return;
+
+            const verification = await fetch(
+                "https://api.monobank.ua/api/merchant/invoice/status?invoiceId=" +
+                    encodeURIComponent(invoiceId),
+                {
+                    headers: { "X-Token": process.env.MONO_TOKEN },
+                    signal: AbortSignal.timeout(5000)
+                }
+            );
+
+            if (!verification.ok) {
+                console.warn("GA4 PURCHASE MONO CHECK FAILED:", orderId);
+                return;
+            }
+
+            const payment = await verification.json();
+
+            if (
+                payment.status !== "success" ||
+                String(payment.reference || "") !== String(orderId) ||
+                Number(payment.ccy) !== 980 ||
+                Number(payment.amount) !== paidCents ||
+                Number(payment.finalAmount ?? payment.amount) !== paidCents
+            ) {
+                console.warn("GA4 PURCHASE MONO NOT VERIFIED:", orderId);
+                return;
+            }
+
+        } else if (
+            paidCents !== 0 ||
+            dueCents !== 0 ||
+            !Array.isArray(order.usedCertificates) ||
+            !order.usedCertificates.length
+        ) {
+            return;
+        }
+
+        const items = getMonalGA4PurchaseItems(order, valueCents);
+
+        if (!items.length) return;
+
+        const response = await fetch(
+            "https://www.google-analytics.com/mp/collect" +
+                "?measurement_id=G-87PVMWLBDF" +
+                "&api_secret=" + encodeURIComponent(apiSecret),
+            {
+                method: "POST",
+
+                headers: {
+                    "Content-Type": "application/json"
+                },
+
+                body: JSON.stringify({
+                    client_id: context.client_id,
+
+                    events: [{
+                        name: "purchase",
+
+                        params: {
+                            transaction_id: "monal-" + String(orderId),
+                            currency: "UAH",
+                            value: valueCents / 100,
+
+                            ...(context.session_id
+                                ? { session_id: context.session_id }
+                                : {}),
+
+                            engagement_time_msec: 1,
+                            items
+                        }
+                    }]
+                }),
+
+                signal: AbortSignal.timeout(5000)
+            }
+        );
+
+        if (!response.ok) {
+            console.warn("GA4 PURCHASE HTTP ERROR:", orderId, response.status);
+            return;
+        }
+
+        console.log("GA4 PURCHASE SENT:", orderId, valueCents / 100);
+
+    } catch (error) {
+        console.warn("GA4 PURCHASE FAILED:", orderId);
+    }
+}
+
+async function completePendingMonalOrder(orderId, order, monoData = null) {
+    const [result] = await db.query(
         `
         UPDATE monal_pending_orders
         SET
             status = 'completed',
             completed_at = NOW()
         WHERE order_id = ?
+          AND status <> 'completed'
         `,
         [String(orderId)]
     );
 
     ORDERS.delete(String(orderId));
+
+    if (result.affectedRows === 1) {
+        void sendMonalGA4Purchase(orderId, order, monoData);
+    }
 }
 
 function getEffectiveDiscount(customerStatus, totalSpent) {
@@ -22016,7 +22270,7 @@ if (order.source === "bot" && order.userId) {
     );
 }
 
-await completePendingMonalOrder(orderId);
+await completePendingMonalOrder(orderId, order, data);
 
 res.sendStatus(200);
 });
@@ -22270,7 +22524,7 @@ app.post("/send-free-order", async (req, res) => {
         });
     }
 
-    await completePendingMonalOrder(orderId);
+    await completePendingMonalOrder(orderId, order);
 
     res.json({ ok: true });
 });
